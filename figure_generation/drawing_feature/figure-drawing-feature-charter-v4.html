@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Drawing Feature Figure</title>
+<style>
+    html, body { margin: 0; background: #ffffff; }
+    canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="fig" width="1648" height="712"></canvas>
+
+<script>
+// --- field algorithms ported verbatim from center-debug.html ---
+
+function computeWallClearanceField(mask, width, height) {
+    const clearance = new Float64Array(width * height).fill(Infinity);
+
+    for (let index = 0; index < clearance.length; index++) {
+        if (mask[index]) {
+            clearance[index] = 0;
+            continue;
+        }
+        const px = index % width;
+        const py = (index / width) | 0;
+        if (px === 0 || py === 0 || px === width - 1 || py === height - 1) {
+            clearance[index] = 0.5;
+        }
+    }
+
+    runGridDijkstra(clearance, mask, width, height, false);
+    return clearance;
+}
+
+function isClearancePeak(clearance, mask, width, height, index) {
+    const epsilon = 1e-4;
+    const px = index % width;
+    const py = (index / width) | 0;
+    const value = clearance[index];
+
+    for (let dy = -1; dy <= 1; dy++) {
+        const ny = py + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = px + dx;
+            if (nx < 0 || nx >= width) continue;
+            if (clearance[ny * width + nx] > value + epsilon) return false;
+        }
+    }
+
+    return true;
+}
+
+function isSimplePoint(remaining, width, height, index) {
+    const px = index % width;
+    const py = (index / width) | 0;
+    const at = (dx, dy) => {
+        const nx = px + dx;
+        const ny = py + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) return 0;
+        return remaining[ny * width + nx] ? 1 : 0;
+    };
+    const ring = [
+        at(1, 0), at(1, -1), at(0, -1), at(-1, -1),
+        at(-1, 0), at(-1, 1), at(0, 1), at(1, 1)
+    ];
+
+    let connectivity = 0;
+    for (const k of [0, 2, 4, 6]) {
+        const a = 1 - ring[k];
+        const b = 1 - ring[(k + 1) % 8];
+        const c = 1 - ring[(k + 2) % 8];
+        connectivity += a - a * b * c;
+    }
+    return connectivity === 1;
+}
+
+function extractConnectedCenterRidge(clearance, mask, width, height) {
+    const pixelCount = width * height;
+    const remaining = new Uint8Array(pixelCount);
+    const anchor = new Uint8Array(pixelCount);
+
+    for (let index = 0; index < pixelCount; index++) {
+        if (mask[index]) continue;
+        remaining[index] = 1;
+        if (isClearancePeak(clearance, mask, width, height, index)) {
+            anchor[index] = 1;
+        }
+    }
+
+    const heapIndices = [];
+    const heapValues = [];
+
+    const heapPush = (index, value) => {
+        let i = heapIndices.length;
+        heapIndices.push(index);
+        heapValues.push(value);
+        while (i > 0) {
+            const parent = (i - 1) >> 1;
+            if (heapValues[parent] <= heapValues[i]) break;
+            [heapValues[parent], heapValues[i]] = [heapValues[i], heapValues[parent]];
+            [heapIndices[parent], heapIndices[i]] = [heapIndices[i], heapIndices[parent]];
+            i = parent;
+        }
+    };
+
+    const heapPop = () => {
+        const topIndex = heapIndices[0];
+        const lastIndex = heapIndices.pop();
+        const lastValue = heapValues.pop();
+        if (heapIndices.length) {
+            heapIndices[0] = lastIndex;
+            heapValues[0] = lastValue;
+            let i = 0;
+            for (;;) {
+                const left = 2 * i + 1;
+                const right = left + 1;
+                let smallest = i;
+                if (left < heapValues.length && heapValues[left] < heapValues[smallest]) smallest = left;
+                if (right < heapValues.length && heapValues[right] < heapValues[smallest]) smallest = right;
+                if (smallest === i) break;
+                [heapValues[smallest], heapValues[i]] = [heapValues[i], heapValues[smallest]];
+                [heapIndices[smallest], heapIndices[i]] = [heapIndices[i], heapIndices[smallest]];
+                i = smallest;
+            }
+        }
+        return topIndex;
+    };
+
+    for (let index = 0; index < pixelCount; index++) {
+        if (remaining[index] && !anchor[index]) heapPush(index, clearance[index]);
+    }
+
+    while (heapIndices.length) {
+        const index = heapPop();
+        if (!remaining[index] || anchor[index]) continue;
+        if (!isSimplePoint(remaining, width, height, index)) continue;
+
+        remaining[index] = 0;
+
+        const px = index % width;
+        const py = (index / width) | 0;
+        for (let dy = -1; dy <= 1; dy++) {
+            const ny = py + dy;
+            if (ny < 0 || ny >= height) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = px + dx;
+                if (nx < 0 || nx >= width) continue;
+                const neighborIndex = ny * width + nx;
+                if (remaining[neighborIndex] && !anchor[neighborIndex]) {
+                    heapPush(neighborIndex, clearance[neighborIndex]);
+                }
+            }
+        }
+    }
+
+    return remaining;
+}
+
+function runGridDijkstra(distances, mask, width, height, wallsBlock) {
+    const heapIndices = [];
+    const heapValues = [];
+
+    const heapPush = (index, value) => {
+        let i = heapIndices.length;
+        heapIndices.push(index);
+        heapValues.push(value);
+        while (i > 0) {
+            const parent = (i - 1) >> 1;
+            if (heapValues[parent] <= heapValues[i]) break;
+            [heapValues[parent], heapValues[i]] = [heapValues[i], heapValues[parent]];
+            [heapIndices[parent], heapIndices[i]] = [heapIndices[i], heapIndices[parent]];
+            i = parent;
+        }
+    };
+
+    const heapPop = () => {
+        const topIndex = heapIndices[0];
+        const topValue = heapValues[0];
+        const lastIndex = heapIndices.pop();
+        const lastValue = heapValues.pop();
+        if (heapIndices.length) {
+            heapIndices[0] = lastIndex;
+            heapValues[0] = lastValue;
+            let i = 0;
+            for (;;) {
+                const left = 2 * i + 1;
+                const right = left + 1;
+                let smallest = i;
+                if (left < heapValues.length && heapValues[left] < heapValues[smallest]) smallest = left;
+                if (right < heapValues.length && heapValues[right] < heapValues[smallest]) smallest = right;
+                if (smallest === i) break;
+                [heapValues[smallest], heapValues[i]] = [heapValues[i], heapValues[smallest]];
+                [heapIndices[smallest], heapIndices[i]] = [heapIndices[i], heapIndices[smallest]];
+                i = smallest;
+            }
+        }
+        return { index: topIndex, value: topValue };
+    };
+
+    for (let index = 0; index < distances.length; index++) {
+        if (Number.isFinite(distances[index])) heapPush(index, distances[index]);
+    }
+
+    while (heapIndices.length) {
+        const { index, value } = heapPop();
+        if (value > distances[index] + 1e-9) continue;
+
+        const px = index % width;
+        const py = (index / width) | 0;
+
+        for (let dy = -1; dy <= 1; dy++) {
+            const ny = py + dy;
+            if (ny < 0 || ny >= height) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = px + dx;
+                if (nx < 0 || nx >= width) continue;
+
+                const neighborIndex = ny * width + nx;
+                if (wallsBlock && mask[neighborIndex]) continue;
+                if (dx !== 0 && dy !== 0) {
+                    if (wallsBlock && mask[py * width + nx] && mask[ny * width + px]) continue;
+                }
+
+                const stepCost = (dx !== 0 && dy !== 0) ? Math.SQRT2 : 1;
+                const nextValue = value + stepCost;
+                if (nextValue < distances[neighborIndex] - 1e-9) {
+                    distances[neighborIndex] = nextValue;
+                    heapPush(neighborIndex, nextValue);
+                }
+            }
+        }
+    }
+}
+
+// --- figure definition ---
+
+const PANEL = 512;
+const MARGIN = 28;
+const GAP = 28;
+const PANEL_Y = 28;
+const ALPHA_THRESHOLD = 8;
+
+function spiralStroke() {
+    const points = [];
+    const turns = 2.6;
+    const samples = 420;
+    const r0 = 0.055;
+    const r1 = 0.40;
+    for (let i = 0; i <= samples; i++) {
+        const t = i / samples;
+        const theta = t * turns * 2 * Math.PI - Math.PI / 2;
+        const r = r0 + (r1 - r0) * t;
+        points.push({ x: 0.5 + r * Math.cos(theta), y: 0.5 + r * Math.sin(theta) });
+    }
+    return { width: 13, points };
+}
+
+const panels = [
+    {
+        caption: 'Maze',
+        strokes: [
+            { width: 16, points: [{ x: 0.0, y: 1 / 3 }, { x: 0.75, y: 1 / 3 }] },
+            { width: 16, points: [{ x: 1.0, y: 2 / 3 }, { x: 0.25, y: 2 / 3 }] }
+        ]
+    },
+    {
+        caption: 'Point obstacle',
+        strokes: [
+            { width: 22, points: [{ x: 0.82, y: 0.82 }, { x: 0.8201, y: 0.8201 }] }
+        ]
+    },
+    {
+        caption: 'Spiral',
+        strokes: [spiralStroke()]
+    }
+];
+
+// --- rendering ---
+
+const fig = document.getElementById('fig');
+const ctx = fig.getContext('2d');
+
+const WALL_COLOR = '#17181c';
+const RIDGE_COLOR = '#e8362d';
+const NEAR = [255, 249, 246];     // near the center ridge
+const FAR = [166, 181, 208];      // far from the center ridge
+const GLOW = [255, 214, 202];     // warm halo hugging the ridge
+const CONTOUR = [70, 87, 122];    // iso-distance lines
+
+function mix(a, b, t) {
+    return [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t
+    ];
+}
+
+function strokeInto(context, size, strokes) {
+    context.clearRect(0, 0, size, size);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.strokeStyle = '#000';
+    for (const stroke of strokes) {
+        if (!stroke.points.length) continue;
+        context.beginPath();
+        stroke.points.forEach((point, index) => {
+            const x = point.x * size;
+            const y = point.y * size;
+            if (index === 0) context.moveTo(x, y);
+            else context.lineTo(x, y);
+        });
+        context.lineWidth = Math.max(1, stroke.width * (size / PANEL));
+        context.stroke();
+    }
+}
+
+function buildMask(size, strokes) {
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = size;
+    maskCanvas.height = size;
+    const maskCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+    strokeInto(maskCtx, size, strokes);
+    const alpha = maskCtx.getImageData(0, 0, size, size).data;
+    const mask = new Uint8Array(size * size);
+    for (let i = 0; i < mask.length; i++) {
+        mask[i] = alpha[i * 4 + 3] > ALPHA_THRESHOLD ? 1 : 0;
+    }
+    return mask;
+}
+
+function computePanel(strokes) {
+    const size = PANEL;
+    const mask = buildMask(size, strokes);
+    const clearance = computeWallClearanceField(mask, size, size);
+    const centers = extractConnectedCenterRidge(clearance, mask, size, size);
+    const distances = new Float64Array(size * size).fill(Infinity);
+    const centerIndices = [];
+    for (let i = 0; i < mask.length; i++) {
+        if (centers[i]) {
+            distances[i] = 0;
+            centerIndices.push(i);
+        }
+    }
+    runGridDijkstra(distances, mask, size, size, true);
+    return { mask, distances, centerIndices };
+}
+
+// cosmetic-only smoothing of the field before coloring; softens the
+// angular chamfer-metric contours without touching the real data
+function smoothField(distances, mask, size, passes) {
+    let src = new Float64Array(distances.length);
+    let dst = new Float64Array(distances.length);
+    let dmax = 0;
+    for (let i = 0; i < distances.length; i++) {
+        if (!mask[i] && Number.isFinite(distances[i]) && distances[i] > dmax) dmax = distances[i];
+    }
+    for (let i = 0; i < distances.length; i++) {
+        src[i] = Number.isFinite(distances[i]) ? distances[i] : dmax;
+    }
+    for (let pass = 0; pass < passes; pass++) {
+        for (let py = 0; py < size; py++) {
+            for (let px = 0; px < size; px++) {
+                const index = py * size + px;
+                if (mask[index]) { dst[index] = src[index]; continue; }
+                let sum = 0;
+                let count = 0;
+                for (let dy = -1; dy <= 1; dy++) {
+                    const ny = py + dy;
+                    if (ny < 0 || ny >= size) continue;
+                    for (let dx = -1; dx <= 1; dx++) {
+                        const nx = px + dx;
+                        if (nx < 0 || nx >= size) continue;
+                        const neighborIndex = ny * size + nx;
+                        if (mask[neighborIndex]) continue;
+                        sum += src[neighborIndex];
+                        count++;
+                    }
+                }
+                dst[index] = count ? sum / count : src[index];
+            }
+        }
+        [src, dst] = [dst, src];
+    }
+    return src;
+}
+
+function renderPanel(panel, originX) {
+    const size = PANEL;
+    const { mask, distances: rawDistances, centerIndices } = computePanel(panel.strokes);
+    const distances = smoothField(rawDistances, mask, size, 6);
+
+    let dmax = 0;
+    for (let i = 0; i < distances.length; i++) {
+        if (!mask[i] && Number.isFinite(distances[i]) && distances[i] > dmax) dmax = distances[i];
+    }
+    if (dmax <= 0) dmax = 1;
+
+    const ringPeriod = size / 13;
+    const image = new ImageData(size, size);
+    const data = image.data;
+
+    for (let i = 0; i < mask.length; i++) {
+        const idx = i * 4;
+        if (mask[i]) {
+            data[idx] = 23; data[idx + 1] = 24; data[idx + 2] = 28;
+            data[idx + 3] = 255;
+            continue;
+        }
+        const d = Number.isFinite(distances[i]) ? distances[i] : dmax;
+        const t = Math.min(1, d / dmax);
+
+        // base gradient: light near ridge, cool slate far away
+        let color = mix(NEAR, FAR, Math.pow(t, 0.85));
+
+        // warm halo hugging the ridge
+        const glow = Math.exp(-d / (size * 0.045));
+        color = mix(color, GLOW, glow * 0.85);
+
+        // thin anti-aliased iso-distance contour lines
+        const phase = d % ringPeriod;
+        const distToLine = Math.min(phase, ringPeriod - phase);
+        const line = Math.exp(-(distToLine * distToLine) / (2 * 0.75 * 0.75));
+        color = mix(color, CONTOUR, line * 0.42);
+
+        data[idx] = Math.round(color[0]);
+        data[idx + 1] = Math.round(color[1]);
+        data[idx + 2] = Math.round(color[2]);
+        data[idx + 3] = 255;
+    }
+
+    const panelCanvas = document.createElement('canvas');
+    panelCanvas.width = size;
+    panelCanvas.height = size;
+    panelCanvas.getContext('2d').putImageData(image, 0, 0);
+    ctx.drawImage(panelCanvas, originX, PANEL_Y);
+
+    // center ridge as smooth red dots
+    ctx.save();
+    ctx.translate(originX, PANEL_Y);
+    ctx.fillStyle = RIDGE_COLOR;
+    for (const centerIndex of centerIndices) {
+        const px = centerIndex % size;
+        const py = (centerIndex / size) | 0;
+        ctx.beginPath();
+        ctx.arc(px + 0.5, py + 0.5, 2.1, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // anti-aliased walls drawn on top of the binary mask
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = WALL_COLOR;
+    for (const stroke of panel.strokes) {
+        ctx.beginPath();
+        stroke.points.forEach((point, index) => {
+            const x = point.x * size;
+            const y = point.y * size;
+            if (index === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        });
+        ctx.lineWidth = stroke.width;
+        ctx.stroke();
+    }
+    ctx.restore();
+
+    // panel frame
+    ctx.strokeStyle = '#d4d4da';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(originX + 0.5, PANEL_Y + 0.5, size - 1, size - 1);
+
+    // caption
+    ctx.fillStyle = '#1a1a1a';
+    ctx.font = 'bold 36px Charter, Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(panel.caption, originX + size / 2, PANEL_Y + size + 48);
+}
+
+function renderLegend() {
+    const y = PANEL_Y + PANEL + 118;
+    const targetWidth = fig.width - 2 * MARGIN;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    const makeItems = (s) => [
+        {
+            draw: (x) => {
+                ctx.strokeStyle = WALL_COLOR;
+                ctx.lineWidth = 9 * s;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(x + 5 * s, y);
+                ctx.lineTo(x + 39 * s, y);
+                ctx.stroke();
+            },
+            swatchWidth: 44 * s,
+            label: 'drawn walls'
+        },
+        {
+            draw: (x) => {
+                ctx.strokeStyle = RIDGE_COLOR;
+                ctx.lineWidth = 4.5 * s;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(x + 5 * s, y);
+                ctx.lineTo(x + 39 * s, y);
+                ctx.stroke();
+            },
+            swatchWidth: 44 * s,
+            label: 'computed center (d = 0)'
+        },
+        {
+            draw: (x) => {
+                const gradient = ctx.createLinearGradient(x, 0, x + 44 * s, 0);
+                gradient.addColorStop(0, 'rgb(' + GLOW.join(',') + ')');
+                gradient.addColorStop(0.35, 'rgb(' + NEAR.join(',') + ')');
+                gradient.addColorStop(1, 'rgb(' + FAR.join(',') + ')');
+                ctx.fillStyle = gradient;
+                ctx.fillRect(x, y - 6 * s, 44 * s, 12 * s);
+                ctx.strokeStyle = '#c4c4cc';
+                ctx.lineWidth = 1;
+                ctx.strokeRect(x + 0.5, y - 6 * s - 0.5, 44 * s - 1, 12 * s + 1);
+            },
+            swatchWidth: 44 * s,
+            label: 'geodesic distance from center'
+        }
+    ];
+
+    const measure = (s) => {
+        ctx.font = Math.round(19 * s) + 'px Charter, Georgia, serif';
+        const items = makeItems(s);
+        let total = 0;
+        for (const item of items) {
+            item.labelWidth = ctx.measureText(item.label).width;
+            total += item.swatchWidth + 10 * s + item.labelWidth;
+        }
+        total += 46 * s * (items.length - 1);
+        return { items, total };
+    };
+
+    // scale the legend so it spans the full figure width
+    let scale = targetWidth / measure(1).total;
+    let { items, total } = measure(scale);
+    scale *= targetWidth / total;
+    ({ items, total } = measure(scale));
+
+    let x = (fig.width - total) / 2;
+    for (const item of items) {
+        item.draw(x);
+        ctx.fillStyle = '#555';
+        ctx.fillText(item.label, x + item.swatchWidth + 10 * scale, y + scale);
+        x += item.swatchWidth + 10 * scale + item.labelWidth + 46 * scale;
+    }
+    ctx.textBaseline = 'alphabetic';
+}
+
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(0, 0, fig.width, fig.height);
+
+panels.forEach((panel, i) => {
+    renderPanel(panel, MARGIN + i * (PANEL + GAP));
+});
+renderLegend();
+
+document.title = 'done';
+</script>
+</body>
+</html>
